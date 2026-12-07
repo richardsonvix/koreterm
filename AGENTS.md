@@ -527,7 +527,10 @@ that govern each symbol you change, or that none does.
   `App.onEndSession`, `registerInstallerRestart`, the lifecycle window), the
   bell (its title glyph: `title_glyph`, `withTitleGlyph` in
   `win32/tab_label.zig`), taskbar progress and icon, crash minidumps and
-  Sentry, the COM apartment, default-terminal handoff, the CLI and the
+  Sentry, UI-thread hang dumps (`win32/hang_watch.zig`,
+  `minidump_windows.writeHangDump`), Remote Desktop sessions in host
+  processes of their own (`win32/rdp_remote.zig`: the `Pane` proxy,
+  `maybeRunHost`, the watch that ends a stuck host; `rdp_pane.Local`), the COM apartment, default-terminal handoff, the CLI and the
   `koreterm.com` wrapper.
 - [build-release-ci.md](docs/agents/log/build-release-ci.md): `build.zig`
   (including the `bench:*` steps' `addBenchCoreImport`)

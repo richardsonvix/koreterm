@@ -344,7 +344,10 @@
         "src/crash/**",
         "src/cli/**",
         "src/main*.zig",
-        "src/font/face/freetype.zig"
+        "src/font/face/freetype.zig",
+        "src/apprt/win32/rdp_remote.zig",
+        "src/apprt/win32/hang_watch.zig",
+        "src/apprt/win32/rdp_pane.zig"
       ]
     },
     {

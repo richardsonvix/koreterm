@@ -430,6 +430,8 @@ test {
     _ = @import("win32/terminals_import_dialog.zig");
     _ = @import("win32/profile_credentials.zig");
     _ = @import("win32/rdp_pane.zig");
+    _ = @import("win32/rdp_remote.zig");
+    _ = @import("win32/hang_watch.zig");
     _ = @import("win32/rdp_clipboard.zig");
     _ = @import("win32/rdp_command_dialog.zig");
     _ = @import("win32/rdp_connection_dialog.zig");

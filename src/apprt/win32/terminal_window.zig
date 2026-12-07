@@ -4262,7 +4262,7 @@ pub const Surface = struct {
             .password = if (kept) |entry| entry.password else null,
             .transfer_dir = transfer_dir,
         }, rect.right, rect.bottom, rdpOptions(config, target), self.rdpEvents());
-        if (self.rdp_pane == null) self.showRdpNotice("Remote Desktop could not start: this Windows has no Remote Desktop control koreterm can host.");
+        if (self.rdp_pane == null) self.showRdpNotice("Remote Desktop could not start: koreterm could not start the process that runs the session.");
     }
 
     /// A connection's own quality settings, else the config's.
@@ -4294,6 +4294,7 @@ pub const Surface = struct {
             .connected = &rdpConnected,
             .sent = &rdpSent,
             .waiting = &rdpWaiting,
+            .hung = &rdpHung,
         };
     }
 
@@ -4505,6 +4506,15 @@ pub const Surface = struct {
         };
         self.requestRepaint() catch {};
         self.showRdpNotice("The Remote Desktop session ended. Right-click the tab and pick Reconnect, or open the profile again.");
+    }
+
+    /// The session's host process stopped answering and was ended
+    /// (`rdp_remote.zig`), so the rest of koreterm kept going: as an end,
+    /// with its own notice.
+    fn rdpHung(ctx: *anyopaque) void {
+        const self: *Surface = @ptrCast(@alignCast(ctx));
+        rdpEnded(ctx);
+        self.showRdpNotice("The Remote Desktop session stopped responding and was closed, so the rest of koreterm could go on. Right-click the tab and pick Reconnect, or open the profile again.");
     }
 
     /// A keep-reconnecting session spent a burst of sign-ins: say when the

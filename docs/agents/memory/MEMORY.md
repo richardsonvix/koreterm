@@ -13,3 +13,4 @@
 - [RDP .rdp export, persistent reconnect, group restore](rdp-file-export.md) — .rdp export (password via DPAPI added 2026-11-19 for 1.3.152), keep-reconnecting, group restore; open question on reason=5 drops; built into 1.3.152
 - [RDP transfer](rdp-transfer.md) — Send Files to Server through a shared transfer folder (\tsclient), built into 1.3.152, unverified on a real server
 - [Discoverability](feedback-discoverability.md) — check create/duplicate flows are reachable from tab/new-tab menus; point out gaps unasked
+- [RDP process isolation](rdp-process-isolation.md) — each RDP session in its own host process + UI hang watch/dumps; packaged 1.3.156 (2026-12-07), unverified on real sessions

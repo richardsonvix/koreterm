@@ -30,6 +30,17 @@ pub fn main() !MainReturn {
         build_config.artifact == .exe and
         build_config.app_runtime == .win32)
     {
+        // A Remote Desktop session's host process (`rdp_remote.zig`): none
+        // of koreterm's own start-up, only the session.
+        if (@import("apprt/win32/rdp_remote.zig").maybeRunHost()) |exit_code| {
+            posix.exit(exit_code);
+        }
+    }
+
+    if (comptime builtin.target.os.tag == .windows and
+        build_config.artifact == .exe and
+        build_config.app_runtime == .win32)
+    {
         // Origin capture first: the portable update helper can exit this
         // process, and the origin is what later diagnostics attribute that
         // exit to.

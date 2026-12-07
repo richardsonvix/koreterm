@@ -9,6 +9,10 @@
 //! When the session ends (the remote side logs off, the connection fails or
 //! drops), the control goes and the placeholder shell shows, saying so.
 //!
+//! Since 2026-12-07 the control runs in a process of its own per session
+//! (`rdp_remote.zig`): `Pane` is the proxy the tabs hold, `Local` the
+//! control the host process runs.
+//!
 //! The password comes from the Windows Credential Manager
 //! (`profile_credentials.zig`) and is handed to the control through
 //! `IMsTscNonScriptable::put_ClearTextPassword`. Nothing here logs a server,
@@ -337,6 +341,63 @@ fn succeeded(hr: HRESULT) bool {
     return hr >= 0;
 }
 
+// --- What the UI thread is doing in the control ------------------------
+//
+// The control runs on koreterm's UI thread, so a call into it that waits
+// on its server freezes every window. The hang watch (`hang_watch.zig`)
+// reads, from its own thread, which call is in flight and since when.
+
+var in_flight_name = std.atomic.Value(usize).init(0);
+var in_flight_since = std.atomic.Value(u64).init(0);
+var live_panes = std.atomic.Value(u32).init(0);
+
+/// A call into the control the UI thread has not come back from.
+pub const InFlight = struct {
+    name: [*:0]const u16,
+    /// `GetTickCount64` when it started.
+    since_ms: u64,
+
+    /// The member's name in `buf` (names are ASCII).
+    pub fn nameUtf8(self: InFlight, buf: []u8) []const u8 {
+        var i: usize = 0;
+        while (i < buf.len and self.name[i] != 0) : (i += 1) buf[i] = if (self.name[i] < 0x80) @intCast(self.name[i]) else '?';
+        return buf[0..i];
+    }
+};
+
+pub fn inFlight() ?InFlight {
+    const name = in_flight_name.load(.acquire);
+    if (name == 0) return null;
+    return .{ .name = @ptrFromInt(name), .since_ms = in_flight_since.load(.acquire) };
+}
+
+/// Remote Desktop panes alive in this process.
+pub fn liveCount() u32 {
+    return live_panes.load(.acquire);
+}
+
+/// Mark `name` (a string literal, so its pointer outlives the call) as in
+/// flight; `endCall` clears it. Nested calls keep the outer one's mark.
+fn beginCall(name: [*:0]const u16) bool {
+    if (in_flight_name.load(.acquire) != 0) return false;
+    in_flight_since.store(GetTickCount64(), .release);
+    in_flight_name.store(@intFromPtr(name), .release);
+    return true;
+}
+
+fn endCall(began: bool) void {
+    if (began) in_flight_name.store(0, .release);
+}
+
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+
+/// Invoke `id` on `disp`, marked in flight as `name` for the hang watch.
+fn invoke(disp: *IDispatch, name: [*:0]const u16, id: i32, flags: u16, params: *DISPPARAMS, result: ?*VARIANT) HRESULT {
+    const began = beginCall(name);
+    defer endCall(began);
+    return disp.vtbl.Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, flags, params, result, null, null);
+}
+
 fn dispid(disp: *IDispatch, name: [*:0]const u16) ?i32 {
     var names = [_][*:0]const u16{name};
     var id: [1]i32 = .{0};
@@ -348,7 +409,7 @@ fn put(disp: *IDispatch, name: [*:0]const u16, value: *VARIANT) bool {
     const id = dispid(disp, name) orelse return false;
     var named = [_]i32{DISPID_PROPERTYPUT};
     var params: DISPPARAMS = .{ .rgvarg = @ptrCast(value), .rgdispidNamedArgs = &named, .cArgs = 1, .cNamedArgs = 1 };
-    return succeeded(disp.vtbl.Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT, &params, null, null, null));
+    return succeeded(invoke(disp, name, id, DISPATCH_PROPERTYPUT, &params, null));
 }
 
 fn putI4(disp: *IDispatch, name: [*:0]const u16, value: i32) bool {
@@ -374,7 +435,7 @@ fn get(disp: *IDispatch, name: [*:0]const u16) ?VARIANT {
     const id = dispid(disp, name) orelse return null;
     var params: DISPPARAMS = .{};
     var result: VARIANT = .{};
-    if (!succeeded(disp.vtbl.Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET, &params, &result, null, null))) return null;
+    if (!succeeded(invoke(disp, name, id, DISPATCH_PROPERTYGET, &params, &result))) return null;
     return result;
 }
 
@@ -394,13 +455,13 @@ fn callI4s(disp: *IDispatch, name: [*:0]const u16, comptime n: usize, args: [n]i
     var values: [n]VARIANT = undefined;
     for (args, 0..) |arg, i| values[n - 1 - i] = .{ .vt = VT_I4, .data = .{ .lVal = arg } };
     var params: DISPPARAMS = .{ .rgvarg = &values, .cArgs = n };
-    return succeeded(disp.vtbl.Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params, null, null, null));
+    return succeeded(invoke(disp, name, id, DISPATCH_METHOD, &params, null));
 }
 
 fn call(disp: *IDispatch, name: [*:0]const u16) bool {
     const id = dispid(disp, name) orelse return false;
     var params: DISPPARAMS = .{};
-    return succeeded(disp.vtbl.Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &params, null, null, null));
+    return succeeded(invoke(disp, name, id, DISPATCH_METHOD, &params, null));
 }
 
 // --- The pane -----------------------------------------------------------
@@ -458,6 +519,9 @@ pub const Events = struct {
     /// A pane that keeps reconnecting (`Options.persistent_reconnect`)
     /// spent a burst of sign-ins: the next one is `minutes` away.
     paused: ?*const fn (ctx: *anyopaque, minutes: u32) void = null,
+    /// The session's host stopped answering and was ended
+    /// (`rdp_remote.zig`): as `ended`, the pane is gone. Null: `ended`.
+    hung: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// What `Pane.typeRunLine` came to. Keys reaching the session are all that
@@ -729,7 +793,15 @@ fn afterDrop(state: DropState) Drop {
     return .reconnect;
 }
 
-pub const Pane = struct {
+/// A session as the tabs and groups hold it: a proxy for the control run
+/// in a host process of its own (`rdp_remote.zig`), so a stuck control
+/// ends alone instead of freezing koreterm. `Local` is the control itself,
+/// which only a host runs.
+pub const Pane = @import("rdp_remote.zig").Pane;
+
+/// The Remote Desktop control in this process: what a session's host
+/// process runs (`rdp_remote.hostMain`).
+pub const Local = struct {
     alloc: Allocator,
     hwnd: HWND,
     control: *IDispatch,
@@ -841,7 +913,7 @@ pub const Pane = struct {
     /// (`start`), after asking for the credentials when none are kept. Null
     /// when the control cannot be made (no atl.dll or no Remote Desktop
     /// client); the pane then shows its placeholder shell.
-    pub fn create(alloc: Allocator, parent: HWND, target: Target, login: Login, width: i32, height: i32, options: Options, events: Events) ?*Pane {
+    pub fn create(alloc: Allocator, parent: HWND, target: Target, login: Login, width: i32, height: i32, options: Options, events: Events) ?*Local {
         const loaded = loadAtl() orelse {
             log.warn("rdp pane: atl.dll could not host the control", .{});
             return null;
@@ -863,7 +935,10 @@ pub const Pane = struct {
             // the class is made once here first, and AtlAxWin gets its CLSID.
             var clsid_buf: [40]u16 = undefined;
             const clsid_text = servedClass(name, &clsid_buf) orelse continue;
-            const made = CreateWindowExW(0, L("AtlAxWin"), clsid_text.ptr, style, 0, 0, @max(1, width), @max(1, height), parent, null, GetModuleHandleW(null), null) orelse continue;
+            const began = beginCall(L("CreateControl"));
+            const made_or_null = CreateWindowExW(0, L("AtlAxWin"), clsid_text.ptr, style, 0, 0, @max(1, width), @max(1, height), parent, null, GetModuleHandleW(null), null);
+            endCall(began);
+            const made = made_or_null orelse continue;
             var unk: ?*IUnknown = null;
             if (succeeded(loaded.get_control(made, &unk)) and unk != null) {
                 if (isRemoteDesktop(unk.?)) {
@@ -888,7 +963,7 @@ pub const Pane = struct {
         }
         const disp: *IDispatch = @ptrCast(@alignCast(disp_raw.?));
 
-        const self = alloc.create(Pane) catch {
+        const self = alloc.create(Local) catch {
             _ = disp.vtbl.Release(disp);
             _ = unk.vtbl.Release(unk);
             _ = DestroyWindow(window);
@@ -896,6 +971,7 @@ pub const Pane = struct {
         };
         const desk_w = std.math.clamp(width, 200, 8192);
         const desk_h = std.math.clamp(height, 200, 8192);
+        _ = live_panes.fetchAdd(1, .acq_rel);
         self.* = .{
             .alloc = alloc,
             .hwnd = window,
@@ -961,7 +1037,7 @@ pub const Pane = struct {
     /// ShowRedirectionWarningDialog 17; the collection's RescanDrives,
     /// DriveByIndex, DriveCount 3 to 5; a drive's Name 3 and
     /// RedirectionState 4.
-    fn shareTransfer(self: *Pane, dir: []const u8) void {
+    fn shareTransfer(self: *Local, dir: []const u8) void {
         if (getDispatch(self.control, L("AdvancedSettings9")) orelse getDispatch(self.control, L("AdvancedSettings2"))) |adv| {
             defer _ = adv.vtbl.Release(adv);
             // Every other drive stays on this PC.
@@ -978,12 +1054,12 @@ pub const Pane = struct {
 
     /// The transfer folder and its name on the server, when the
     /// connection shares one.
-    pub fn transfer(self: *const Pane) ?struct { dir: []const u8, letter: u8 } {
+    pub fn transfer(self: *const Local) ?struct { dir: []const u8, letter: u8 } {
         const dir = self.transfer_dir orelse return null;
         return .{ .dir = dir, .letter = self.transfer_letter orelse return null };
     }
 
-    fn setPassword(self: *Pane, text: []const u8) void {
+    fn setPassword(self: *Local, text: []const u8) void {
         var raw: ?*anyopaque = null;
         if (!succeeded(self.unknown.vtbl.QueryInterface(self.unknown, &IID_IMsTscNonScriptable, &raw)) or raw == null) return;
         const ns: *INonScriptable = @ptrCast(@alignCast(raw.?));
@@ -1005,14 +1081,14 @@ pub const Pane = struct {
         const window = hwnd orelse return;
         _ = KillTimer(window, start_timer);
         const raw = GetPropW(window, prop_name) orelse return;
-        const self: *Pane = @ptrCast(@alignCast(raw));
+        const self: *Local = @ptrCast(@alignCast(raw));
         self.start();
     }
 
     /// Sign in and connect: with the kept credentials, or with the ones the
     /// person types into Windows' credential prompt, kept when they check
     /// "Remember".
-    fn start(self: *Pane) void {
+    fn start(self: *Local) void {
         if (self.started) return;
         self.started = true;
         if (self.password == null) self.askCredentials();
@@ -1023,13 +1099,13 @@ pub const Pane = struct {
     }
 
     /// Hand the control the login and connect.
-    fn connect(self: *Pane) void {
+    fn connect(self: *Local) void {
         if (self.user.len != 0) _ = putText(self.control, L("UserName"), self.alloc, self.user);
         if (self.password) |text| if (text.len != 0) self.setPassword(text);
         if (!call(self.control, L("Connect"))) log.warn("rdp pane: Connect failed", .{});
     }
 
-    fn askCredentials(self: *Pane) void {
+    fn askCredentials(self: *Local) void {
         const typed = promptCredentials(self.alloc, self.hwnd, self.user) orelse return;
         self.alloc.free(self.user);
         self.user = typed.user;
@@ -1045,14 +1121,14 @@ pub const Pane = struct {
     /// asked to take it (`resizeTick`), so a pane whose proportions changed
     /// (a move to a monitor of another DPI, a resized window) is covered
     /// again instead of showing bands of the terminal behind it.
-    pub fn resize(self: *Pane, width: i32, height: i32) void {
+    pub fn resize(self: *Local, width: i32, height: i32) void {
         self.placeIn(self.origin_x, self.origin_y, width, height);
     }
 
     /// The pane's area is `width` x `height` at `x`, `y` in its parent (a
     /// cell of a group's grid). As `resize`, the session follows once the
     /// size settles.
-    pub fn placeIn(self: *Pane, x: i32, y: i32, width: i32, height: i32) void {
+    pub fn placeIn(self: *Local, x: i32, y: i32, width: i32, height: i32) void {
         // A minimized window or a hidden pane reports no area: the session
         // keeps its size (asking for one would shrink it to the 200 x 200
         // floor, a display change the server makes every time).
@@ -1071,14 +1147,14 @@ pub const Pane = struct {
     /// While `on`, the session keeps its desktop's size and the pane only
     /// scales it (`keep_desktop`); off, it follows the pane's size again
     /// from the next `resize` (the tab it moves to gives one).
-    pub fn keepDesktop(self: *Pane, on: bool) void {
+    pub fn keepDesktop(self: *Local, on: bool) void {
         self.keep_desktop = on;
         if (on) _ = KillTimer(self.hwnd, resize_timer);
     }
 
     /// The remote desktop's size as a percentage of the pane's
     /// (`desk_scale_pct`); the session follows once the size settles.
-    pub fn setDesktopScale(self: *Pane, pct: u8) void {
+    pub fn setDesktopScale(self: *Local, pct: u8) void {
         const clamped = std.math.clamp(pct, 25, 100);
         if (clamped == self.desk_scale_pct) return;
         self.desk_scale_pct = clamped;
@@ -1087,14 +1163,14 @@ pub const Pane = struct {
     }
 
     /// The desktop size the session is asked for: the pane's, scaled.
-    fn wantedDesktop(self: *const Pane) [2]i32 {
+    fn wantedDesktop(self: *const Local) [2]i32 {
         const pct: i32 = self.desk_scale_pct;
         const w = @divTrunc(self.pane_w * pct, 100);
         const h = @divTrunc(self.pane_h * pct, 100);
         return .{ std.math.clamp(w, 200, 8192), std.math.clamp(h, 200, 8192) };
     }
 
-    fn place(self: *Pane) void {
+    fn place(self: *Local) void {
         const rect = fitRect(self.options.scaling, self.pane_w, self.pane_h, self.desk_w, self.desk_h);
         _ = MoveWindow(self.hwnd, self.origin_x + rect.left, self.origin_y + rect.top, rect.right - rect.left, rect.bottom - rect.top, 1);
     }
@@ -1103,7 +1179,7 @@ pub const Pane = struct {
         const window = hwnd orelse return;
         _ = KillTimer(window, resize_timer);
         const raw = GetPropW(window, prop_name) orelse return;
-        const self: *Pane = @ptrCast(@alignCast(raw));
+        const self: *Local = @ptrCast(@alignCast(raw));
         self.fitSession();
     }
 
@@ -1113,25 +1189,25 @@ pub const Pane = struct {
     /// fit the control to it. A server or client without that (before
     /// Windows 8.1 / Server 2012 R2) keeps the old size, fitted as before.
     /// Not connected yet: the next connect takes it.
-    fn fitSession(self: *Pane) void {
+    fn fitSession(self: *Local) void {
         if (self.keep_desktop) return;
         const wanted = self.wantedDesktop();
         self.askDesktop(wanted[0], wanted[1]);
     }
 
     /// The remote desktop's size now.
-    pub fn desktopSize(self: *const Pane) [2]i32 {
+    pub fn desktopSize(self: *const Local) [2]i32 {
         return .{ self.desk_w, self.desk_h };
     }
 
     /// Ask the session for a `width` x `height` desktop even while it keeps
     /// its size (`keep_desktop`): a group's "Fit all" and its way back.
     /// The control scales it into the pane (`SmartSizing`).
-    pub fn setDesktopSize(self: *Pane, width: i32, height: i32) void {
+    pub fn setDesktopSize(self: *Local, width: i32, height: i32) void {
         self.askDesktop(std.math.clamp(width, 200, 8192), std.math.clamp(height, 200, 8192));
     }
 
-    fn askDesktop(self: *Pane, w: i32, h: i32) void {
+    fn askDesktop(self: *Local, w: i32, h: i32) void {
         if (w == self.desk_w and h == self.desk_h) return;
         if (!self.isConnected()) {
             if (self.started and !self.options_reconnect) return;
@@ -1156,7 +1232,7 @@ pub const Pane = struct {
 
     /// Move the control under `parent` (a group's grid, or a tab's pane),
     /// telling `events` from now on. The session goes on as it was.
-    pub fn reparent(self: *Pane, parent: HWND, events: Events) void {
+    pub fn reparent(self: *Local, parent: HWND, events: Events) void {
         // The parent's own painting must not cover the control.
         const WS_CLIPCHILDREN: isize = 0x02000000;
         _ = SetWindowLongPtrW(parent, GWL_STYLE, GetWindowLongPtrW(parent, GWL_STYLE) | WS_CLIPCHILDREN);
@@ -1168,7 +1244,7 @@ pub const Pane = struct {
 
     /// Whether the mouse and keyboard reach the session. Off, it is only
     /// watched (a group's grid); the control still draws.
-    pub fn setInteractive(self: *Pane, on: bool) void {
+    pub fn setInteractive(self: *Local, on: bool) void {
         // Disabling the control does not take the focus from its input
         // child (the session's own window inside it): a watched session
         // that had the focus (the tab it came from, or Interact) kept
@@ -1187,13 +1263,13 @@ pub const Pane = struct {
 
     /// A keep-reconnecting pane waiting out a pause between bursts of
     /// sign-ins (`Options.persistent_reconnect`).
-    pub fn isPaused(self: *const Pane) bool {
+    pub fn isPaused(self: *const Local) bool {
         return self.pause_left != 0;
     }
 
     /// The tab menu's Reconnect during a pause: the next sign-in now, with
     /// a new burst.
-    pub fn reconnectNow(self: *Pane) void {
+    pub fn reconnectNow(self: *Local) void {
         if (self.pause_left == 0) return;
         self.pause_left = 0;
         self.reconnects = 0;
@@ -1204,7 +1280,7 @@ pub const Pane = struct {
     /// Take `options`. What the control reads only when it connects
     /// (`Options.needsReconnect`) makes a connected session connect again,
     /// once, from the poll: one more sign-in with the kept login.
-    pub fn applyOptions(self: *Pane, options: Options) void {
+    pub fn applyOptions(self: *Local, options: Options) void {
         const reconnect = self.options.needsReconnect(options);
         self.options = options;
         self.place();
@@ -1220,7 +1296,7 @@ pub const Pane = struct {
     }
 
     /// The options the control reads when it connects.
-    fn writeQuality(self: *Pane) void {
+    fn writeQuality(self: *Local) void {
         _ = putI4(self.control, L("ColorDepth"), self.options.colors);
         if (getDispatch(self.control, L("AdvancedSettings9")) orelse getDispatch(self.control, L("AdvancedSettings2"))) |adv| {
             defer _ = adv.vtbl.Release(adv);
@@ -1238,17 +1314,17 @@ pub const Pane = struct {
         }
     }
 
-    pub fn focus(self: *Pane) void {
+    pub fn focus(self: *Local) void {
         _ = SetFocus(self.hwnd);
     }
 
     /// The session is connected (not connecting, not dropped).
-    pub fn isConnected(self: *Pane) bool {
+    pub fn isConnected(self: *Local) bool {
         return connectedState(self.control) == 1;
     }
 
     /// The server and login, for PowerShell remoting. Borrowed.
-    pub fn remoting(self: *const Pane) Remoting {
+    pub fn remoting(self: *const Local) Remoting {
         return .{ .server = self.server, .user = self.user, .password = self.password, .profile_id = self.profile_id, .port = self.port };
     }
 
@@ -1256,14 +1332,14 @@ pub const Pane = struct {
     /// clipboard (which the session shares), then Win+R, and from the
     /// message loop Ctrl+V and Enter (`sendTick`). `Events.sent` says how it
     /// went. The line stays on this PC's clipboard.
-    pub fn typeRunLine(self: *Pane, line: []const u8) SendError!void {
+    pub fn typeRunLine(self: *Local, line: []const u8) SendError!void {
         return self.typeRunLineThen(line, null);
     }
 
     /// `typeRunLine`, then, once Enter has gone, `clipboard_after` on the
     /// clipboard (which the session shares): what the line's program reads
     /// from it (Prepare server, `rdp_command_dialog.prepareLine`).
-    pub fn typeRunLineThen(self: *Pane, line: []const u8, clipboard_after: ?[]const u8) SendError!void {
+    pub fn typeRunLineThen(self: *Local, line: []const u8, clipboard_after: ?[]const u8) SendError!void {
         if (!self.isConnected()) return error.NotConnected;
         if (self.send_step != 0) return error.Busy;
         if (self.clipboard_after) |text| self.alloc.free(text);
@@ -1280,7 +1356,7 @@ pub const Pane = struct {
 
     /// Ctrl+Shift+Esc into the session: Task Manager, which opens even when
     /// Explorer (and with it the Run box) is gone.
-    pub fn openTaskManager(self: *Pane) SendError!void {
+    pub fn openTaskManager(self: *Local) SendError!void {
         if (!self.isConnected()) return error.NotConnected;
         if (self.send_step != 0) return error.Busy;
         self.focus();
@@ -1288,7 +1364,7 @@ pub const Pane = struct {
     }
 
     /// One batch of keys into the session, as `SendKeys` takes them.
-    fn sendKeys(self: *Pane, keys: []const Key) bool {
+    fn sendKeys(self: *Local, keys: []const Key) bool {
         var up: [8]i16 = undefined;
         var data: [8]i32 = undefined;
         if (keys.len > up.len) return false;
@@ -1300,7 +1376,9 @@ pub const Pane = struct {
             up[i] = if (key.up) -1 else 0;
             data[i] = key.code;
         }
+        const began = beginCall(L("SendKeys"));
         const hr = ns.vtbl.SendKeys(ns, @intCast(keys.len), &up, &data);
+        endCall(began);
         if (!succeeded(hr)) log.warn("rdp pane: SendKeys refused hr=0x{x}", .{@as(u32, @bitCast(hr))});
         return succeeded(hr);
     }
@@ -1311,7 +1389,7 @@ pub const Pane = struct {
             _ = KillTimer(window, send_timer);
             return;
         };
-        const self: *Pane = @ptrCast(@alignCast(raw));
+        const self: *Local = @ptrCast(@alignCast(raw));
         switch (self.send_step) {
             1 => {
                 if (!self.isConnected() or !self.sendKeys(&keys_paste)) return self.sendDone(.failed);
@@ -1332,14 +1410,14 @@ pub const Pane = struct {
         }
     }
 
-    fn sendDone(self: *Pane, outcome: Sent) void {
+    fn sendDone(self: *Local, outcome: Sent) void {
         _ = KillTimer(self.hwnd, send_timer);
         self.send_step = 0;
         self.events.sent(self.events.ctx, outcome);
     }
 
     /// End the session and the control (the pane goes, or the session ended).
-    pub fn destroy(self: *Pane) void {
+    pub fn destroy(self: *Local) void {
         noteEvent("pane={x} destroyed connected_state={d}", .{ @intFromPtr(self), connectedState(self.control) });
         _ = KillTimer(self.hwnd, poll_timer);
         _ = KillTimer(self.hwnd, start_timer);
@@ -1354,7 +1432,12 @@ pub const Pane = struct {
         if (connectedState(self.control) != 0) _ = call(self.control, L("Disconnect"));
         _ = self.control.vtbl.Release(self.control);
         _ = self.unknown.vtbl.Release(self.unknown);
-        _ = DestroyWindow(self.hwnd);
+        {
+            const began = beginCall(L("DestroyWindow"));
+            defer endCall(began);
+            _ = DestroyWindow(self.hwnd);
+        }
+        _ = live_panes.fetchSub(1, .acq_rel);
         if (self.password) |text| {
             @memset(text, 0);
             self.alloc.free(text);
@@ -1381,7 +1464,7 @@ pub const Pane = struct {
     fn tick(hwnd: ?HWND, _: UINT, _: usize, _: u32) callconv(.winapi) void {
         const window = hwnd orelse return;
         const raw = GetPropW(window, prop_name) orelse return;
-        const self: *Pane = @ptrCast(@alignCast(raw));
+        const self: *Local = @ptrCast(@alignCast(raw));
         self.ticks +|= 1;
         const state = connectedState(self.control);
         if (state != 0) {
@@ -1525,7 +1608,7 @@ pub const Pane = struct {
     /// its own. A link that is down waits, up to `max_offline_polls`,
     /// without a sign-in, so the reconnects (`max_reconnects`, each a
     /// logon) are spent only on a server that can be reached.
-    fn networkReady(self: *Pane) enum { ready, waiting, gave_up } {
+    fn networkReady(self: *Local) enum { ready, waiting, gave_up } {
         if (self.probe) |probe| switch (probe.result()) {
             .checking => {
                 self.offline_polls +|= 1;
@@ -1580,7 +1663,7 @@ pub const Pane = struct {
 
     /// The pane whose control holds `hwnd` (the control's own windows are
     /// its descendants), if any.
-    fn owning(hwnd: ?HWND) ?*Pane {
+    fn owning(hwnd: ?HWND) ?*Local {
         var at = hwnd;
         var depth: usize = 0;
         while (at) |window| : (depth += 1) {
@@ -1605,7 +1688,7 @@ pub fn takeReleaseKey(hwnd: ?HWND, message: UINT, wparam: usize) bool {
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
     if (GetKeyState(VK_CONTROL) >= 0 or GetKeyState(VK_MENU) >= 0) return false;
-    const pane = Pane.owning(hwnd) orelse return false;
+    const pane = Local.owning(hwnd) orelse return false;
     pane.events.released(pane.events.ctx);
     return true;
 }

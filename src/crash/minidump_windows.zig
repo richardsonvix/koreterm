@@ -14,10 +14,14 @@ const EXCEPTION_EXECUTE_HANDLER: c_long = 1;
 const MiniDumpWithDataSegs: u32 = 0x00000001;
 const MiniDumpWithHandleData: u32 = 0x00000004;
 const MiniDumpWithUnloadedModules: u32 = 0x00000020;
+const MiniDumpWithThreadInfo: u32 = 0x00001000;
 const MiniDumpType =
     MiniDumpWithDataSegs |
     MiniDumpWithHandleData |
     MiniDumpWithUnloadedModules;
+/// A hang dump has no exception: what matters is where every thread
+/// waits, and since when (`MiniDumpWithThreadInfo`).
+const HangDumpType = MiniDumpType | MiniDumpWithThreadInfo;
 
 // minidumpapiset.h declares this struct inside `#include <pshpack4.h>`, so on
 // 64-bit Windows the pointer sits at offset 4 and the struct is 16 bytes, not
@@ -150,13 +154,80 @@ fn dumpDirectoryW(path: []const u8) !windows.PathSpace {
     return result;
 }
 
+/// Write a dump of the whole process while it runs, with no exception:
+/// the hang watch (`apprt/win32/hang_watch.zig`) calls it from its own
+/// thread when the UI thread stops answering. `koreterm-hang-<pid>-<ms>.dmp`
+/// in the crash directory; its path goes into `out` for the watch's note.
+pub fn writeHangDump(out: []u8) ![]const u8 {
+    if (crash_dir.len == 0) return error.NotInitialized;
+    if (writing.swap(true, .seq_cst)) return error.Busy;
+    defer writing.store(false, .seq_cst);
+    try writeDumpIn(crash_dir, crash_dir_w.span(), null, "koreterm-hang");
+    const path = std.mem.sliceTo(&dump_path_buf, 0);
+    if (path.len > out.len) return error.NameTooLong;
+    @memcpy(out[0..path.len], path);
+    return out[0..path.len];
+}
+
+/// Write a dump of another process (a hung Remote Desktop host,
+/// `apprt/win32/rdp_remote.zig`) before it is ended:
+/// `koreterm-rdphost-<pid>-<ms>.dmp` in the crash directory. `process`
+/// needs PROCESS_QUERY_INFORMATION and PROCESS_VM_READ (a handle from
+/// CreateProcess has them). Its path goes into `out`.
+pub fn writeProcessHangDump(process: windows.HANDLE, pid: windows.DWORD, out: []u8) ![]const u8 {
+    if (crash_dir.len == 0) return error.NotInitialized;
+    if (writing.swap(true, .seq_cst)) return error.Busy;
+    defer writing.store(false, .seq_cst);
+    const path = try formatDumpPathNamed(&dump_path_buf, crash_dir, "koreterm-rdphost", pid, std.time.milliTimestamp());
+    if (path.len > out.len) return error.NameTooLong;
+    @memcpy(out[0..path.len], path);
+    const base_dir_w = crash_dir_w.span();
+    const filename = std.fs.path.basename(path);
+    const sep_len: usize = if (base_dir_w.len > 0 and base_dir_w[base_dir_w.len - 1] == '\\') 0 else 1;
+    const wide_len = base_dir_w.len + sep_len + filename.len;
+    if (wide_len > dump_path_w.len) return error.NameTooLong;
+    @memcpy(dump_path_w[0..base_dir_w.len], base_dir_w);
+    if (sep_len != 0) dump_path_w[base_dir_w.len] = '\\';
+    for (filename, base_dir_w.len + sep_len..) |c, i| dump_path_w[i] = c;
+    dump_path_w[wide_len] = 0;
+    const handle = windows.kernel32.CreateFileW(
+        &dump_path_w,
+        windows.GENERIC_WRITE,
+        windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE,
+        null,
+        windows.CREATE_ALWAYS,
+        windows.FILE_ATTRIBUTE_NORMAL,
+        null,
+    );
+    if (handle == windows.INVALID_HANDLE_VALUE) return windows.unexpectedError(windows.kernel32.GetLastError());
+    defer windows.CloseHandle(handle);
+    if (MiniDumpWriteDump(process, pid, handle, HangDumpType, null, null, null) == 0) {
+        const err = windows.kernel32.GetLastError();
+        _ = DeleteFileW(&dump_path_w);
+        return windows.unexpectedError(err);
+    }
+    return out[0..path.len];
+}
+
+/// The crash directory the dumps go to, once `init` ran ("" before).
+pub fn directory() []const u8 {
+    return crash_dir;
+}
+
 fn writeMinidumpIn(base_dir: []const u8, base_dir_w: [:0]const u16, info: *windows.EXCEPTION_POINTERS) !void {
-    const path = try formatDumpPath(
+    try writeDumpIn(base_dir, base_dir_w, info, "koreterm");
+}
+
+fn writeDumpIn(base_dir: []const u8, base_dir_w: [:0]const u16, info: ?*windows.EXCEPTION_POINTERS, prefix: []const u8) !void {
+    const path = try formatDumpPathNamed(
         &dump_path_buf,
         base_dir,
+        prefix,
         windows.GetCurrentProcessId(),
         std.time.milliTimestamp(),
     );
+    // `writeHangDump` reads the path back as a NUL-terminated string.
+    if (path.len < dump_path_buf.len) dump_path_buf[path.len] = 0;
 
     const filename = std.fs.path.basename(path);
     const sep_len: usize = if (base_dir_w.len > 0 and base_dir_w[base_dir_w.len - 1] == '\\') 0 else 1;
@@ -183,9 +254,10 @@ fn writeMinidumpIn(base_dir: []const u8, base_dir_w: [:0]const u16, info: *windo
     };
     defer windows.CloseHandle(handle);
 
-    var exception_info: MINIDUMP_EXCEPTION_INFORMATION = .{
+    var exception_info: MINIDUMP_EXCEPTION_INFORMATION = undefined;
+    if (info) |pointers| exception_info = .{
         .ThreadId = windows.GetCurrentThreadId(),
-        .ExceptionPointers = info,
+        .ExceptionPointers = pointers,
         .ClientPointers = 0,
     };
 
@@ -193,8 +265,8 @@ fn writeMinidumpIn(base_dir: []const u8, base_dir_w: [:0]const u16, info: *windo
         windows.GetCurrentProcess(),
         windows.GetCurrentProcessId(),
         handle,
-        MiniDumpType,
-        &exception_info,
+        if (info == null) HangDumpType else MiniDumpType,
+        if (info == null) null else &exception_info,
         null,
         null,
     ) == 0) {
@@ -210,13 +282,29 @@ fn formatDumpPath(
     pid: windows.DWORD,
     timestamp_ms: i64,
 ) ![]const u8 {
+    return formatDumpPathNamed(buf, base_dir, "koreterm", pid, timestamp_ms);
+}
+
+fn formatDumpPathNamed(
+    buf: []u8,
+    base_dir: []const u8,
+    prefix: []const u8,
+    pid: windows.DWORD,
+    timestamp_ms: i64,
+) ![]const u8 {
     if (base_dir.len == 0) return error.InvalidDirectory;
     const sep: []const u8 = if (std.fs.path.isSep(base_dir[base_dir.len - 1])) "" else &.{std.fs.path.sep};
     return try std.fmt.bufPrint(
         buf,
-        "{s}{s}koreterm-{d}-{d}.dmp",
-        .{ base_dir, sep, pid, timestamp_ms },
+        "{s}{s}{s}-{d}-{d}.dmp",
+        .{ base_dir, sep, prefix, pid, timestamp_ms },
     );
+}
+
+test "formatDumpPathNamed names a hang dump apart from a crash dump" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try formatDumpPathNamed(&buf, "C:\\crash", "koreterm-hang", 7, 9);
+    try std.testing.expectEqualStrings("C:\\crash\\koreterm-hang-7-9.dmp", path);
 }
 
 test "formatDumpPath appends separator and dmp extension" {

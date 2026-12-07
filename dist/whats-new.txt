@@ -1,3 +1,14 @@
+koreterm 1.3.156
+
+- Each Remote Desktop session now runs in a process of its own. A
+  session that stops responding no longer freezes all of koreterm: after
+  10 seconds without an answer it is closed by itself, its tab says so
+  (Reconnect in the tab's menu opens it again), and every other tab
+  goes on.
+- When koreterm itself stops responding for more than 6 seconds, it
+  writes a dump and a line in hangs.log in its crash folder, so the
+  cause can be found.
+
 koreterm 1.3.155
 
 - A paste into PowerShell or cmd no longer arrives with [200~ before it

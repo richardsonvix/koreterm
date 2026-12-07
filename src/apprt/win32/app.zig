@@ -74,6 +74,7 @@ const closeRightTabsConfirmAccept = win32.closeRightTabsConfirmAccept;
 const closeThisTabConfirmAccept = win32.closeThisTabConfirmAccept;
 const config_edit = @import("../../config/edit.zig");
 const rdp_pane = @import("rdp_pane.zig");
+const hang_watch = @import("hang_watch.zig");
 const rdp_group = @import("rdp_group.zig");
 const local_update = @import("local_update.zig");
 const site_update = @import("site_update.zig");
@@ -831,6 +832,9 @@ pub const App = struct {
     /// The never-shown top-level window that answers end-session messages
     /// (`createLifecycleWindow`); null if it could not be made.
     lifecycle_hwnd: ?HWND = null,
+    /// Pings the UI thread through the message window from its own thread,
+    /// and writes a hang dump when it stops answering (`hang_watch.zig`).
+    hang_watch: ?*hang_watch.Watch = null,
     core_ticking: bool = false,
     quit_timer_id: ?UINT_PTR = null,
     /// Above zero while an app-wide binding chain runs
@@ -2814,9 +2818,12 @@ pub const App = struct {
     pub fn openAppWindows(self: *App) !void {
         try self.createMessageWindow();
         self.createLifecycleWindow();
+        if (self.registry.message_hwnd) |hwnd| self.hang_watch = hang_watch.Watch.start(self.core_app.alloc, hwnd);
     }
 
     pub fn closeAppWindows(self: *App) void {
+        if (self.hang_watch) |watch| watch.deinit(self.core_app.alloc);
+        self.hang_watch = null;
         self.closeLifecycleWindow();
         self.closeMessageWindow();
     }

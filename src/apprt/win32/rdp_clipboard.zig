@@ -20,6 +20,7 @@
 const std = @import("std");
 const c = @import("consts.zig");
 const sys = @import("sys.zig");
+const rdp_remote = @import("rdp_remote.zig");
 const types = @import("../win32_types.zig");
 
 const HWND = types.HWND;
@@ -65,6 +66,9 @@ pub fn sessionOwner() ?HWND {
     const owner = GetClipboardOwner() orelse return null;
     var pid: DWORD = 0;
     _ = GetWindowThreadProcessId(owner, &pid);
+    // Sessions run in host processes of their own (`rdp_remote.zig`);
+    // their controls own what was copied in them.
+    if (rdp_remote.isHostProcess(pid)) return owner;
     if (pid != sys.GetCurrentProcessId()) return null;
     var name: [64]u16 = undefined;
     const len = sys.GetClassNameW(owner, &name, name.len);
