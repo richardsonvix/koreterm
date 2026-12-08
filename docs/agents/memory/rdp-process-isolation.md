@@ -12,7 +12,7 @@ On 2026-12-07 the user reported frequent whole-app freezes. They had to end kore
 
 Evidence then: one WER `AppHangB1` (2026-11-29, 1.3.154) with no dump. The cause is not proven.
 
-Written and built 2026-12-07 (Debug `zig build` OK; filters `rdp` 111/112, `minidump` 76/77, `facade` 74/75, 1 skipped each; full suite not run; packaged as 1.3.156 update.zip, not committed or published):
+Written and built 2026-12-07 (Debug `zig build` OK; filters `rdp` 111/112, `minidump` 76/77, `facade` 74/75, 1 skipped each; full suite not run; packaged as 1.3.156 update.zip, pushed as dcba8f2ac, not published as a release):
 - `src/apprt/win32/hang_watch.zig`: a thread pings the App message window. After 6 s it writes `koreterm-hang-*.dmp` and a line in `hangs.log`. Both go in the crash folder, which is `<portable>\crash` for the user's portable install.
 - `src/apprt/win32/rdp_remote.zig`: each session runs in `koreterm.exe --koreterm-rdp-host`. `rdp_pane.Pane` is now a proxy; the old in-process struct is `rdp_pane.Local`. A host that does not answer for 10 s is dumped (`koreterm-rdphost-*.dmp`) and ended. The tab then shows the `Events.hung` notice.
 - Log entry: RDP-HOST-01 in `docs/agents/log/app-lifecycle.md`.
