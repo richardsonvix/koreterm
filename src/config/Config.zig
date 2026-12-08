@@ -8497,6 +8497,22 @@ pub const Keybinds = struct {
                 .{ .copy_to_clipboard = .mixed },
                 .{ .performable = true },
             );
+            // Windows: Ctrl+V pastes, as in Windows Terminal, so every
+            // program gets the text the same way (bash's Ctrl+V types the
+            // next key literally; PSReadLine and Claude Code read the
+            // clipboard themselves, which waits on a Remote Desktop
+            // session's copy). Performable: a clipboard with no text (an
+            // image) lets the key through to the program, whose own Ctrl+V
+            // reads it (`Surface.paste_key_performable`). Put before
+            // Ctrl+Shift+V so menus keep showing that one.
+            if (builtin.target.os.tag == .windows) {
+                try self.set.putFlags(
+                    alloc,
+                    .{ .key = .{ .unicode = 'v' }, .mods = .{ .ctrl = true } },
+                    .paste_from_clipboard,
+                    .{ .performable = true },
+                );
+            }
             try self.set.putFlags(
                 alloc,
                 .{ .key = .{ .unicode = 'v' }, .mods = mods },
@@ -10342,6 +10358,10 @@ test "default Windows keybinds: clipboard, focus cycle, fullscreen, undo and sea
         // goes on to the program in the pane.
         .{ .trigger = .{ .key = .{ .unicode = 'z' }, .mods = .{ .ctrl = true, .shift = true } }, .action = .{ .undo = {} }, .performable = true },
         .{ .trigger = .{ .key = .{ .unicode = 'y' }, .mods = .{ .ctrl = true, .shift = true } }, .action = .{ .redo = {} }, .performable = true },
+        // Ctrl+V pastes like Ctrl+Shift+V; with no text on the clipboard
+        // (an image) the key goes on to the program.
+        .{ .trigger = .{ .key = .{ .unicode = 'v' }, .mods = .{ .ctrl = true } }, .action = .{ .paste_from_clipboard = {} }, .performable = true },
+        .{ .trigger = .{ .key = .{ .unicode = 'v' }, .mods = .{ .ctrl = true, .shift = true } }, .action = .{ .paste_from_clipboard = {} }, .performable = true },
         .{ .trigger = .{ .key = .{ .physical = .f3 } }, .action = .{ .navigate_search = .previous }, .performable = true },
         .{ .trigger = .{ .key = .{ .physical = .f3 }, .mods = .{ .shift = true } }, .action = .{ .navigate_search = .next }, .performable = true },
     };

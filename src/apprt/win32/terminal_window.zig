@@ -1827,6 +1827,20 @@ pub const Surface = struct {
             };
         }
 
+        // A paste key (Ctrl+V) that finds no text and no files on the
+        // clipboard, only an image, say, performs nothing: the key goes
+        // on to the program, which reads the clipboard itself (Claude
+        // Code's image paste). Asked without opening the clipboard, so
+        // nothing a session copied is fetched for it.
+        if (state == .paste and self.core_surface.paste_key_performable and
+            self.app.test_clipboard_source == null and
+            sys.IsClipboardFormatAvailable(c.CF_UNICODETEXT) == 0 and
+            sys.IsClipboardFormatAvailable(c.CF_HDROP) == 0)
+        {
+            log.info("paste key found no text on the clipboard: the key goes to the program", .{});
+            return false;
+        }
+
         // What a Remote Desktop session copied is fetched from its server
         // through this (UI) thread: read it on a worker thread, which posts
         // the text back (`completeSessionClipboardRead`), so the window

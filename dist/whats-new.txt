@@ -1,3 +1,16 @@
+koreterm 1.3.157
+
+- Ctrl+V now pastes in every tab (PowerShell, cmd, WSL, Claude Code),
+  as in Windows Terminal. Before, the key went to the program in the
+  tab: bash in WSL pasted nothing, and PowerShell and Claude Code read
+  the clipboard themselves, which came back empty when the copy was made
+  in a Remote Desktop tab.
+- When the clipboard holds only an image, Ctrl+V goes on to the program,
+  so Claude Code (in WSL) pastes the image itself.
+- Ctrl+V no longer reaches vim (block selection) or bash (insert the next
+  key as typed) while the clipboard holds text. To give it back, add
+  keybind = ctrl+v=unbind to the config.
+
 koreterm 1.3.156
 
 - Each Remote Desktop session now runs in a process of its own. A

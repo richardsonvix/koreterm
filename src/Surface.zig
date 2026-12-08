@@ -242,6 +242,13 @@ copy_mode_screen: ?terminal.ScreenSet.Key = null,
 /// always enabled in this state.
 readonly: bool = false,
 
+/// True while a `performable:` key binding's actions run
+/// (`maybeHandleBinding`). A paste it starts that finds no text on the
+/// clipboard (an image, say) then performs nothing, so the key reaches the
+/// program, which reads the clipboard itself (Claude Code's image paste),
+/// instead of an empty bracketed paste. False for a menu or palette paste.
+paste_key_performable: bool = false,
+
 /// Used to send notifications that long running commands have finished.
 /// Requires that shell integration be active. Should represent a nanosecond
 /// precision timestamp. It does not necessarily need to correspond to the
@@ -4529,12 +4536,17 @@ fn maybeHandleBinding(
     // safely: it holds only the allocator, which belongs to the app.
     var actions_arena: std.heap.ArenaAllocator = .init(self.alloc);
     defer actions_arena.deinit();
-    const dispatch = switch (try dispatchLeaf(
+    // Cleared below, never on `.closed`, when `self` may be freed.
+    self.paste_key_performable = leaf.flags.performable;
+    errdefer self.paste_key_performable = false;
+    const dispatched = try dispatchLeaf(
         self,
         actions_arena.allocator(),
         leaf,
         pop_once_table,
-    )) {
+    );
+    if (dispatched != .closed) self.paste_key_performable = false;
+    const dispatch = switch (dispatched) {
         // A closing action ran, so our "self" pointer is not safe to
         // use anymore and we need to just exit immediately.
         .closed => {
